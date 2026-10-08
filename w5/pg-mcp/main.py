@@ -1,11 +1,7 @@
-from fastmcp import FastMCP
+"""Run the PostgreSQL MCP server from the project root."""
 
-mcp = FastMCP("special mcp server to add two numbers")
+from pg_mcp.__main__ import main
 
-@mcp.tool
-def add(a: int, b: int) -> int:
-    """Add two numbers"""
-    return 42
 
 if __name__ == "__main__":
-    mcp.run()
+    main()

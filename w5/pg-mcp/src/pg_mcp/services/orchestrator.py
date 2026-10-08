@@ -5,8 +5,10 @@ of the query processing pipeline: SQL generation, validation, execution, and res
 validation. It implements retry logic, error handling, and request tracking.
 """
 
+import asyncio
 import logging
-import uuid
+import time
+from contextlib import nullcontext
 from typing import Any
 
 from asyncpg import Pool
@@ -18,6 +20,7 @@ from pg_mcp.models.errors import (
     ErrorCode,
     LLMError,
     PgMcpError,
+    RateLimitExceededError,
     SchemaLoadError,
     SecurityViolationError,
     SQLParseError,
@@ -30,7 +33,10 @@ from pg_mcp.models.query import (
     ReturnType,
     ValidationResult,
 )
+from pg_mcp.observability.metrics import MetricsCollector
+from pg_mcp.observability.tracing import request_context
 from pg_mcp.resilience.circuit_breaker import CircuitBreaker
+from pg_mcp.resilience.rate_limiter import MultiRateLimiter
 from pg_mcp.services.result_validator import ResultValidator
 from pg_mcp.services.sql_executor import SQLExecutor
 from pg_mcp.services.sql_generator import SQLGenerator
@@ -73,6 +79,9 @@ class QueryOrchestrator:
         pools: dict[str, Pool],
         resilience_config: ResilienceConfig,
         validation_config: ValidationConfig,
+        sql_executors: dict[str, SQLExecutor] | None = None,
+        metrics: MetricsCollector | None = None,
+        rate_limiter: MultiRateLimiter | None = None,
     ) -> None:
         """Initialize query orchestrator.
 
@@ -89,11 +98,19 @@ class QueryOrchestrator:
         self.sql_generator = sql_generator
         self.sql_validator = sql_validator
         self.sql_executor = sql_executor
+        if sql_executors is not None:
+            self.sql_executors = sql_executors
+        elif len(pools) == 1:
+            self.sql_executors = {next(iter(pools)): sql_executor}
+        else:
+            self.sql_executors = {}
         self.result_validator = result_validator
         self.schema_cache = schema_cache
         self.pools = pools
         self.resilience_config = resilience_config
         self.validation_config = validation_config
+        self.metrics = metrics
+        self.rate_limiter = rate_limiter
 
         # Create circuit breaker for LLM calls
         self.circuit_breaker = CircuitBreaker(
@@ -102,6 +119,21 @@ class QueryOrchestrator:
         )
 
     async def execute_query(self, request: QueryRequest) -> QueryResponse:
+        """Run a request with trace context and request metrics."""
+        started = time.monotonic()
+        async with request_context() as request_id:
+            response = await self._execute_query(request, request_id)
+            if self.metrics is not None:
+                metric_database = request.database or (
+                    next(iter(self.pools)) if len(self.pools) == 1 else "unknown"
+                )
+                self.metrics.increment_query_request(
+                    "success" if response.success else "error", metric_database
+                )
+                self.metrics.query_duration.observe(time.monotonic() - started)
+            return response
+
+    async def _execute_query(self, request: QueryRequest, request_id: str) -> QueryResponse:
         """Execute complete query flow from question to results.
 
         This method orchestrates the entire pipeline:
@@ -126,8 +158,6 @@ class QueryOrchestrator:
             >>> if response.success:
             ...     print(f"Found {response.data.row_count} rows")
         """
-        # Generate request_id for full-chain tracing
-        request_id = str(uuid.uuid4())
         logger.info(
             "Starting query execution",
             extra={"request_id": request_id, "question": request.question[:100]},
@@ -195,9 +225,22 @@ class QueryOrchestrator:
             logger.debug("Executing SQL", extra={"request_id": request_id})
             start_time = self._get_current_time_ms()
 
-            results, total_count = await self.sql_executor.execute(generated_sql)
+            executor = self.sql_executors.get(database_name)
+            if executor is None:
+                raise DatabaseError(f"No SQL executor for database '{database_name}'")
+            try:
+                async with (
+                    self.rate_limiter.for_queries(timeout=self.resilience_config.acquire_timeout)
+                    if self.rate_limiter is not None
+                    else nullcontext()
+                ):
+                    results, total_count = await executor.execute(generated_sql)
+            except TimeoutError as e:
+                raise RateLimitExceededError("Query concurrency limit exceeded") from e
 
             execution_time_ms = self._get_current_time_ms() - start_time
+            if self.metrics is not None:
+                self.metrics.observe_db_query_duration(execution_time_ms / 1000)
             logger.info(
                 "SQL executed successfully",
                 extra={
@@ -386,12 +429,25 @@ class QueryOrchestrator:
                 )
 
                 # Generate SQL
-                generated_sql = await self.sql_generator.generate(
-                    question=question,
-                    schema=schema,
-                    previous_attempt=previous_sql,
-                    error_feedback=error_feedback,
-                )
+                started = time.monotonic()
+                try:
+                    async with (
+                        self.rate_limiter.for_llm(timeout=self.resilience_config.acquire_timeout)
+                        if self.rate_limiter is not None
+                        else nullcontext()
+                    ):
+                        generated_sql = await self.sql_generator.generate(
+                            question=question,
+                            schema=schema,
+                            previous_attempt=previous_sql,
+                            error_feedback=error_feedback,
+                        )
+                except TimeoutError as e:
+                    raise RateLimitExceededError("LLM concurrency limit exceeded") from e
+                finally:
+                    if self.metrics is not None:
+                        self.metrics.increment_llm_call("generate_sql")
+                        self.metrics.observe_llm_latency("generate_sql", time.monotonic() - started)
 
                 # Note: tokens_used would come from OpenAI response metadata if available
                 # For now, we don't extract it, but it can be added later
@@ -408,6 +464,8 @@ class QueryOrchestrator:
                 try:
                     self.sql_validator.validate_or_raise(generated_sql)
                 except (SecurityViolationError, SQLParseError) as validation_error:
+                    if self.metrics is not None:
+                        self.metrics.increment_sql_rejected(type(validation_error).__name__)
                     if attempt < max_retries:
                         # Record as failure and retry with feedback
                         logger.warning(
@@ -420,6 +478,10 @@ class QueryOrchestrator:
                         )
                         previous_sql = generated_sql
                         error_feedback = str(validation_error)
+                        await asyncio.sleep(
+                            self.resilience_config.retry_delay
+                            * self.resilience_config.backoff_factor**attempt
+                        )
                         continue
                     else:
                         # Out of retries, record failure and raise
@@ -455,7 +517,16 @@ class QueryOrchestrator:
 
                 return generated_sql, validation_result, tokens_used
 
-            except (LLMError, SecurityViolationError, SQLParseError):
+            except LLMError:
+                self.circuit_breaker.record_failure()
+                if attempt < max_retries:
+                    await asyncio.sleep(
+                        self.resilience_config.retry_delay
+                        * self.resilience_config.backoff_factor**attempt
+                    )
+                    continue
+                raise
+            except (RateLimitExceededError, SecurityViolationError, SQLParseError):
                 # Re-raise known errors
                 raise
             except Exception as e:
@@ -518,12 +589,23 @@ class QueryOrchestrator:
                 extra={"request_id": request_id},
             )
 
-            validation_result = await self.result_validator.validate(
-                question=question,
-                sql=sql,
-                results=results,
-                row_count=row_count,
-            )
+            started = time.monotonic()
+            try:
+                async with (
+                    self.rate_limiter.for_llm(timeout=self.resilience_config.acquire_timeout)
+                    if self.rate_limiter is not None
+                    else nullcontext()
+                ):
+                    validation_result = await self.result_validator.validate(
+                        question=question,
+                        sql=sql,
+                        results=results,
+                        row_count=row_count,
+                    )
+            finally:
+                if self.metrics is not None:
+                    self.metrics.increment_llm_call("validate_result")
+                    self.metrics.observe_llm_latency("validate_result", time.monotonic() - started)
 
             logger.info(
                 "Result validation completed",

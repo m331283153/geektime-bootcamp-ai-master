@@ -476,30 +476,35 @@ class TestExplainStatements:
         assert is_valid
         assert error is None
 
-    def test_explain_analyze_allowed(self) -> None:
-        """Test EXPLAIN ANALYZE is allowed when EXPLAIN is enabled."""
+    def test_explain_analyze_rejected(self) -> None:
+        """EXPLAIN ANALYZE executes the query and must be rejected."""
         config = SecurityConfig()
         validator = SQLValidator(config=config, allow_explain=True)
 
         sql = "EXPLAIN ANALYZE SELECT * FROM users WHERE id > 100"
         is_valid, error = validator.validate(sql)
-        assert is_valid
-        assert error is None
+        assert not is_valid
+        assert error is not None
 
-    def test_explain_with_dangerous_query_allowed(self) -> None:
-        """Test EXPLAIN with dangerous underlying query is allowed.
-
-        EXPLAIN only shows query plans and doesn't execute the query,
-        so even "EXPLAIN DELETE" is safe as it won't modify data.
-        """
+    def test_explain_with_dangerous_query_rejected(self) -> None:
+        """EXPLAIN is restricted to validated SELECT/WITH statements."""
         config = SecurityConfig()
         validator = SQLValidator(config=config, allow_explain=True)
 
-        # EXPLAIN DELETE is safe - it only shows the execution plan
         sql = "EXPLAIN DELETE FROM users"
         is_valid, error = validator.validate(sql)
-        assert is_valid
-        assert error is None
+        assert not is_valid
+        assert error is not None
+
+    def test_blocked_column_cannot_be_selected_with_star(self) -> None:
+        validator = SQLValidator(config=SecurityConfig(), blocked_columns=["password"])
+        assert validator.validate("SELECT * FROM users")[0] is False
+        assert validator.validate("SELECT users.* FROM users")[0] is False
+        assert validator.validate("SELECT COUNT(*) FROM users")[0] is True
+
+    def test_deny_lists_from_config_are_applied(self) -> None:
+        validator = SQLValidator(config=SecurityConfig(blocked_tables=["secrets"]))
+        assert validator.validate("SELECT id FROM secrets")[0] is False
 
 
 class TestValidatorHelperMethods:

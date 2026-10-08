@@ -180,9 +180,9 @@ class TestSecurityConfig:
         assert "func3" in config.blocked_functions
 
     def test_allow_write_operations(self) -> None:
-        """Test enabling write operations."""
-        config = SecurityConfig(allow_write_operations=True)
-        assert config.allow_write_operations is True
+        """A read-only service must reject an unsupported write setting."""
+        with pytest.raises(ValidationError):
+            SecurityConfig(allow_write_operations=True)
 
     def test_invalid_max_rows(self) -> None:
         """Test invalid max_rows is rejected."""
@@ -292,7 +292,7 @@ class TestObservabilityConfig:
         # 生产环境应该通过环境变量显式设置
         assert config.metrics_port == 9090
         assert config.log_level == "INFO"
-        assert config.log_format == "json"
+        assert config.log_format == "text"
 
     def test_custom_values(self) -> None:
         """Test custom configuration values."""
@@ -359,13 +359,24 @@ class TestSettings:
                 host="custom.host",
                 port=5433,
             ),
-            security=SecurityConfig(
-                allow_write_operations=True,
-            ),
+            security=SecurityConfig(blocked_tables=["private_data"]),
         )
         assert settings.database.host == "custom.host"
         assert settings.database.port == 5433
-        assert settings.security.allow_write_operations is True
+        assert settings.security.blocked_tables == ["private_data"]
+
+    def test_multi_database_and_deny_lists_from_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv(
+            "DATABASES",
+            '[{"name":"first","host":"localhost"},{"name":"second","host":"localhost"}]',
+        )
+        monkeypatch.setenv("SECURITY_BLOCKED_COLUMNS", "users.password,email")
+        settings = Settings(_env_file=None)
+        assert [database.name for database in settings.databases] == ["first", "second"]
+        assert settings.security.blocked_columns == ["users.password", "email"]
 
 
 class TestSettingsGlobalInstance:

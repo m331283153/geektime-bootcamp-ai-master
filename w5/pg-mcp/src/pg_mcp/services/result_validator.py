@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from openai import AsyncOpenAI
 
-from pg_mcp.config.settings import OpenAIConfig, ValidationConfig
+from pg_mcp.config.settings import OpenAIConfig, ValidationConfig, ZhipuConfig
 from pg_mcp.models.errors import LLMError, LLMTimeoutError, LLMUnavailableError
 from pg_mcp.models.query import ResultValidationResult
 from pg_mcp.prompts.result_validation import (
@@ -42,19 +42,21 @@ class ResultValidator:
 
     def __init__(
         self,
-        openai_config: OpenAIConfig,
+        llm_config: OpenAIConfig | ZhipuConfig,
         validation_config: ValidationConfig,
     ) -> None:
         """Initialize result validator with OpenAI and validation configuration.
 
         Args:
-            openai_config: OpenAI configuration including API key and model settings.
+            llm_config: Model provider configuration including API key and model settings.
             validation_config: Validation configuration including thresholds and timeouts.
         """
-        self.openai_config = openai_config
+        self.llm_config = llm_config
         self.validation_config = validation_config
+        self.provider_name = "Zhipu" if isinstance(llm_config, ZhipuConfig) else "OpenAI"
         self.client = AsyncOpenAI(
-            api_key=openai_config.api_key.get_secret_value(),
+            api_key=llm_config.api_key.get_secret_value(),
+            base_url=llm_config.base_url if isinstance(llm_config, ZhipuConfig) else None,
             timeout=validation_config.timeout_seconds,
         )
 
@@ -119,27 +121,29 @@ class ResultValidator:
         try:
             # Call OpenAI API with structured JSON output
             response: ChatCompletion = await self.client.chat.completions.create(
-                model=self.openai_config.model,
+                model=self.llm_config.model,
                 messages=[
                     {"role": "system", "content": RESULT_VALIDATION_SYSTEM_PROMPT},
                     {"role": "user", "content": prompt},
                 ],
                 max_tokens=500,
-                temperature=0.0,  # Use deterministic output for validation
+                temperature=self.llm_config.temperature,
                 response_format={"type": "json_object"},  # Ensure JSON response
             )
 
             # Extract and parse the response
             if not response.choices:
                 raise LLMError(
-                    message="OpenAI returned empty response for result validation",
+                    message=f"{self.provider_name} returned empty response for result validation",
                     details={"response": response.model_dump()},
                 )
 
             content = response.choices[0].message.content
             if not content:
                 raise LLMError(
-                    message="OpenAI returned empty message content for result validation",
+                    message=(
+                        f"{self.provider_name} returned empty message content for result validation"
+                    ),
                     details={"response": response.model_dump()},
                 )
 
@@ -169,7 +173,10 @@ class ResultValidator:
                 )
 
             # Determine if result is acceptable based on threshold
-            is_acceptable = confidence >= self.validation_config.confidence_threshold
+            is_acceptable = confidence >= max(
+                self.validation_config.confidence_threshold,
+                self.validation_config.min_confidence_score,
+            )
 
             return ResultValidationResult(
                 confidence=confidence,
@@ -196,16 +203,16 @@ class ResultValidator:
             # Re-raise LLM errors as-is
             raise
         except Exception as e:
-            # Handle various OpenAI errors
+            # Handle errors from the selected OpenAI-compatible API.
             error_msg = str(e)
             if "authentication" in error_msg.lower() or "api_key" in error_msg.lower():
                 raise LLMUnavailableError(
-                    message="OpenAI API authentication failed - check API key",
+                    message=f"{self.provider_name} API authentication failed - check API key",
                     details={"error": error_msg},
                 ) from e
             if "rate_limit" in error_msg.lower():
                 raise LLMUnavailableError(
-                    message="OpenAI API rate limit exceeded",
+                    message=f"{self.provider_name} API rate limit exceeded",
                     details={"error": error_msg},
                 ) from e
             raise LLMError(

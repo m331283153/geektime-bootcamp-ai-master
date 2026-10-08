@@ -9,7 +9,7 @@
 
 ## 功能特性
 
-- **自然语言转 SQL**：使用 GPT-5.2-mini 将普通英文问题转换为优化的 PostgreSQL 查询
+- **自然语言转 SQL**：使用配置的 OpenAI 或智谱模型生成 PostgreSQL 查询
 - **安全至上**：只读强制执行、阻止危险函数、SQL 注入防护、查询超时控制
 - **结果验证**：基于 AI 的结果验证，提供置信度评分
 - **Schema 智能化**：自动 Schema 缓存，基于 TTL 的刷新机制
@@ -22,7 +22,7 @@
 
 - Python 3.14+
 - PostgreSQL 12+
-- OpenAI API 密钥（用于 GPT-5.2-mini）
+- OpenAI 或智谱 API 密钥
 - UV 包管理器（推荐）或 pip
 
 ### 安装
@@ -78,8 +78,9 @@ DATABASE_USER=your_user
 DATABASE_PASSWORD=your_password
 
 # OpenAI 配置
+LLM_PROVIDER=openai
 OPENAI_API_KEY=sk-your-api-key-here
-OPENAI_MODEL=gpt-5.2-mini
+OPENAI_MODEL=gpt-4o-mini
 
 # 安全设置（可选，显示默认值）
 SECURITY_ALLOW_WRITE_OPERATIONS=false
@@ -87,7 +88,40 @@ SECURITY_MAX_ROWS=10000
 SECURITY_MAX_EXECUTION_TIME=30
 ```
 
+配置多个数据库时，设置 `DATABASES` 为 JSON 数组；此时它会替代单个 `DATABASE_*` 目标。每个数据库需要唯一的 `name`，查询工具通过 `database` 参数选择目标：
+
+```bash
+DATABASES='[{"name":"sales","host":"localhost","user":"readonly","password":"..."},{"name":"inventory","host":"localhost","user":"readonly","password":"..."}]'
+```
+
+可通过 `SECURITY_BLOCKED_TABLES` 和 `SECURITY_BLOCKED_COLUMNS` 设置逗号分隔的禁用名单。设置了禁用列时，`SELECT *` 等通配符投影会被拒绝。服务始终为只读模式；将 `SECURITY_ALLOW_WRITE_OPERATIONS` 设为 `true` 会导致启动配置校验失败。
+
 完整的配置选项请参考 `.env.example`。
+
+### 使用智谱模型
+
+智谱提供兼容 OpenAI SDK 的对话接口。将项目 `.env` 中的模型配置改为：
+
+```dotenv
+LLM_PROVIDER=zhipu
+ZHIPU_API_KEY=your-zhipu-api-key
+ZHIPU_MODEL=glm-4.5
+ZHIPU_BASE_URL=https://open.bigmodel.cn/api/paas/v4/
+ZHIPU_TEMPERATURE=0.1
+```
+
+如果 API Key 来自 Z.AI 国际平台，将 `ZHIPU_BASE_URL` 改为
+`https://api.z.ai/api/paas/v4/`。智谱模式不需要设置 `OPENAI_API_KEY`。
+请使用与 API Key 对应的平台、账户可调用的模型。SQL 生成与结果验证都会使用该模型。
+如果通过内网 HTTP 中转站调用兼容 OpenAI 的接口，可使用中转站实际提供的 API 根路径，
+并显式允许内网 HTTP（例如 `ZHIPU_BASE_URL=http://10.11.203.232:3030/v1`、
+`ZHIPU_ALLOW_INSECURE_HTTP=true`）。公网地址仍须使用 HTTPS。
+中转站的模型名填入 `ZHIPU_MODEL`，API Key 填入 `ZHIPU_API_KEY`。
+启动时需将 `.env` 导入进程环境，例如：
+
+```bash
+uv run --frozen --env-file .env python -m pg_mcp
+```
 
 ### 运行服务器
 
@@ -95,11 +129,25 @@ SECURITY_MAX_EXECUTION_TIME=30
 
 ```bash
 # 使用 UV
-uv run python main.py
+uv run --frozen --env-file .env python -m pg_mcp
 
 # 或使用 pip
 python main.py
 ```
+
+#### 不使用 Claude Desktop 测试
+
+在项目目录执行以下命令。脚本会启动 MCP 服务并通过 stdio 连接，不需要另外打开一个服务终端：
+
+```bash
+# 只检查服务连接和工具列表，不调用模型 API
+.venv/bin/python scripts/smoke_test_mcp.py --list-only
+
+# 实际调用 query 工具，使用 .env 中的数据库和模型配置
+.venv/bin/python scripts/smoke_test_mcp.py --database test
+```
+
+可以用 `--question "你的问题"` 指定查询。脚本会打印工具返回结果；服务返回错误时，脚本以非零状态退出。
 
 #### 与 Claude Desktop 集成
 
@@ -118,16 +166,13 @@ python main.py
         "--directory",
         "/absolute/path/to/pg-mcp",
         "run",
+        "--frozen",
+        "--env-file",
+        ".env",
         "python",
-        "main.py"
-      ],
-      "env": {
-        "DATABASE_HOST": "localhost",
-        "DATABASE_NAME": "your_database",
-        "DATABASE_USER": "your_user",
-        "DATABASE_PASSWORD": "your_password",
-        "OPENAI_API_KEY": "sk-your-api-key-here"
-      }
+        "-m",
+        "pg_mcp"
+      ]
     }
   }
 }
@@ -303,9 +348,9 @@ Return Type: sql
 
 | 变量                 | 描述                    | 默认值         |
 |----------------------|-------------------------|----------------|
-| `OPENAI_API_KEY`     | OpenAI API 密钥         | 必需           |
-| `OPENAI_MODEL`       | 使用的模型              | `gpt-5.2-mini` |
-| `OPENAI_MAX_TOKENS`  | 每次请求的最大 token 数 | `32000`        |
+| `OPENAI_API_KEY`     | OpenAI API 密钥         | OpenAI 模式必需 |
+| `OPENAI_MODEL`       | 使用的模型              | `gpt-4o-mini` |
+| `OPENAI_MAX_TOKENS`  | 每次请求的最大 token 数 | `2000`        |
 | `OPENAI_TEMPERATURE` | 模型温度                | `0.0`          |
 | `OPENAI_TIMEOUT`     | API 超时（秒）            | `30`           |
 
@@ -547,7 +592,7 @@ Error: Schema not found in cache
 
 ```bash
 export OBSERVABILITY_LOG_LEVEL=DEBUG
-uv run python main.py
+uv run --frozen --env-file .env python -m pg_mcp
 ```
 
 ## Claude Desktop 配置
@@ -565,21 +610,13 @@ uv run python main.py
         "--directory",
         "/Users/yourname/projects/pg-mcp",
         "run",
+        "--frozen",
+        "--env-file",
+        ".env",
         "python",
-        "main.py"
-      ],
-      "env": {
-        "DATABASE_HOST": "localhost",
-        "DATABASE_PORT": "5432",
-        "DATABASE_NAME": "mydb",
-        "DATABASE_USER": "postgres",
-        "DATABASE_PASSWORD": "your-password",
-        "OPENAI_API_KEY": "sk-your-api-key-here",
-        "OPENAI_MODEL": "gpt-5.2-mini",
-        "SECURITY_MAX_ROWS": "10000",
-        "CACHE_ENABLED": "true",
-        "OBSERVABILITY_LOG_LEVEL": "INFO"
-      }
+        "-m",
+        "pg_mcp"
+      ]
     }
   }
 }
@@ -598,16 +635,13 @@ uv run python main.py
         "--directory",
         "C:\\Users\\YourName\\projects\\pg-mcp",
         "run",
+        "--frozen",
+        "--env-file",
+        ".env",
         "python",
-        "main.py"
-      ],
-      "env": {
-        "DATABASE_HOST": "localhost",
-        "DATABASE_NAME": "mydb",
-        "DATABASE_USER": "postgres",
-        "DATABASE_PASSWORD": "your-password",
-        "OPENAI_API_KEY": "sk-your-api-key-here"
-      }
+        "-m",
+        "pg_mcp"
+      ]
     }
   }
 }

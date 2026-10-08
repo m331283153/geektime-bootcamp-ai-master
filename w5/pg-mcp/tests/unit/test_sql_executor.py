@@ -149,7 +149,9 @@ class TestSQLExecutor:
 
         # Verify session parameters were set
         assert mock_connection.execute.call_count >= 2  # timeout and search_path
-        mock_connection.fetch.assert_called_once_with(sql)
+        mock_connection.fetch.assert_called_once_with(
+            "SELECT * FROM (SELECT id, name FROM users) AS pg_mcp_result LIMIT 10001"
+        )
 
     @pytest.mark.asyncio
     async def test_execute_with_custom_timeout_and_max_rows(
@@ -164,8 +166,8 @@ class TestSQLExecutor:
         custom_timeout = 60.0
         custom_max_rows = 100
 
-        # Create 200 mock records
-        mock_records = [create_mock_record({"id": i, "value": f"row_{i}"}) for i in range(200)]
+        # The database returns at most max_rows + 1 records.
+        mock_records = [create_mock_record({"id": i, "value": f"row_{i}"}) for i in range(101)]
         mock_connection.fetch.return_value = mock_records
 
         # Act
@@ -174,7 +176,7 @@ class TestSQLExecutor:
         )
 
         # Assert
-        assert count == 200  # Total count before limiting
+        assert count == 101  # Lower bound when truncated
         assert len(results) == 100  # Limited to max_rows
         assert results[0]["id"] == 0
         assert results[99]["id"] == 99
@@ -578,16 +580,18 @@ class TestRowLimiting:
         sql = "SELECT * FROM large_table"
         max_rows = 10
 
-        # Create 100 mock records
-        mock_records = [create_mock_record({"id": i, "value": f"row_{i}"}) for i in range(100)]
+        mock_records = [create_mock_record({"id": i, "value": f"row_{i}"}) for i in range(11)]
         mock_connection.fetch.return_value = mock_records
 
         # Act
         results, count = await executor.execute(sql, max_rows=max_rows)
 
         # Assert
-        assert count == 100  # Total count
+        assert count == 11
         assert len(results) == 10  # Limited results
+        mock_connection.fetch.assert_called_once_with(
+            "SELECT * FROM (SELECT * FROM large_table) AS pg_mcp_result LIMIT 11"
+        )
         # Verify we got the first N rows
         for i in range(10):
             assert results[i]["id"] == i

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
 
-from pg_mcp.config.settings import OpenAIConfig
+from pg_mcp.config.settings import OpenAIConfig, ZhipuConfig
 from pg_mcp.models.errors import LLMError, LLMTimeoutError, LLMUnavailableError
 from pg_mcp.prompts.sql_generation import SQL_GENERATION_SYSTEM_PROMPT, build_user_prompt
 
@@ -35,14 +35,19 @@ class SQLGenerator:
         ... )
     """
 
-    def __init__(self, config: OpenAIConfig) -> None:
-        """Initialize SQL generator with OpenAI configuration.
+    def __init__(self, config: OpenAIConfig | ZhipuConfig) -> None:
+        """Initialize SQL generator with the selected model provider.
 
         Args:
-            config: OpenAI configuration including API key and model settings.
+            config: Model provider configuration including API key and model settings.
         """
         self.config = config
-        self.client = AsyncOpenAI(api_key=config.api_key.get_secret_value(), timeout=config.timeout)
+        self.provider_name = "Zhipu" if isinstance(config, ZhipuConfig) else "OpenAI"
+        self.client = AsyncOpenAI(
+            api_key=config.api_key.get_secret_value(),
+            base_url=config.base_url if isinstance(config, ZhipuConfig) else None,
+            timeout=config.timeout,
+        )
 
     async def generate(
         self,
@@ -107,45 +112,45 @@ class SQLGenerator:
             )
         except TimeoutError as e:
             raise LLMTimeoutError(
-                message=f"OpenAI API request timed out after {self.config.timeout}s",
+                message=f"{self.provider_name} API request timed out after {self.config.timeout}s",
                 details={"timeout": self.config.timeout},
             ) from e
         except Exception as e:
-            # Handle various OpenAI errors
+            # Handle errors from the selected OpenAI-compatible API.
             error_msg = str(e)
             if "authentication" in error_msg.lower() or "api_key" in error_msg.lower():
                 raise LLMUnavailableError(
-                    message="OpenAI API authentication failed - check API key",
+                    message=f"{self.provider_name} API authentication failed - check API key",
                     details={"error": error_msg},
                 ) from e
             if "rate_limit" in error_msg.lower():
                 raise LLMUnavailableError(
-                    message="OpenAI API rate limit exceeded",
+                    message=f"{self.provider_name} API rate limit exceeded",
                     details={"error": error_msg},
                 ) from e
             raise LLMError(
-                message=f"OpenAI API request failed: {error_msg}",
+                message=f"{self.provider_name} API request failed: {error_msg}",
                 details={"error": error_msg},
             ) from e
 
         # Extract SQL from response
         if not response.choices:
             raise LLMError(
-                message="OpenAI returned empty response",
+                message=f"{self.provider_name} returned empty response",
                 details={"response": response.model_dump()},
             )
 
         content = response.choices[0].message.content
         if not content:
             raise LLMError(
-                message="OpenAI returned empty message content",
+                message=f"{self.provider_name} returned empty message content",
                 details={"response": response.model_dump()},
             )
 
         sql = self._extract_sql(content)
         if not sql:
             raise LLMError(
-                message="Failed to extract SQL from OpenAI response",
+                message=f"Failed to extract SQL from {self.provider_name} response",
                 details={"content": content},
             )
 

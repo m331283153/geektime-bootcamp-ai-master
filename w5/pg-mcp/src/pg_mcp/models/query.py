@@ -7,7 +7,7 @@ responses containing query results or errors.
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ReturnType(StrEnum):
@@ -157,59 +157,16 @@ class QueryResponse(BaseModel):
     )
     tokens_used: int | None = Field(None, ge=0, description="LLM tokens used for generation")
 
-    def to_dict(self) -> dict[str, Any]:
-        """Convert response to dictionary for MCP tool return.
-
-        Returns:
-            dict: Dictionary representation compatible with MCP protocol.
-        """
-        # Use model_dump but ensure tokens_used is always present
-        result = self.model_dump(exclude_none=False)
-
-        # Ensure tokens_used is always present (use 0 if None)
-        if result.get("tokens_used") is None:
-            result["tokens_used"] = 0
-
-        return result
-
-    @field_validator("data")
-    @classmethod
-    def validate_data(cls, v: QueryResult | None, info: Any) -> QueryResult | None:
-        """Ensure data is present only when success is True and executed.
-
-        Args:
-            v: The data field value.
-            info: Validation info containing other fields.
-
-        Returns:
-            QueryResult | None: Validated data field.
-        """
-        if hasattr(info, "data"):
-            success = info.data.get("success", False)
-            error = info.data.get("error")
-            if not success and v is not None:
-                raise ValueError("Data should not be present when success is False")
-            if success and error is not None and v is not None:
-                raise ValueError("Cannot have both data and error")
-        return v
-
-    @field_validator("error")
-    @classmethod
-    def validate_error(cls, v: ErrorDetail | None, info: Any) -> ErrorDetail | None:
-        """Ensure error is present when success is False.
-
-        Args:
-            v: The error field value.
-            info: Validation info containing other fields.
-
-        Returns:
-            ErrorDetail | None: Validated error field.
-        """
-        if hasattr(info, "data"):
-            success = info.data.get("success", False)
-            if not success and v is None:
-                raise ValueError("Error must be present when success is False")
-        return v
+    @model_validator(mode="after")
+    def validate_outcome(self) -> "QueryResponse":
+        """Keep successful and failed responses internally consistent."""
+        if self.success and self.error is not None:
+            raise ValueError("Error must not be present when success is True")
+        if not self.success and self.error is None:
+            raise ValueError("Error must be present when success is False")
+        if not self.success and self.data is not None:
+            raise ValueError("Data should not be present when success is False")
+        return self
 
     def to_dict(self) -> dict[str, Any]:
         """Convert response to dictionary.
@@ -217,4 +174,6 @@ class QueryResponse(BaseModel):
         Returns:
             dict: Dictionary representation of query response.
         """
-        return self.model_dump(exclude_none=True)
+        result = self.model_dump(exclude_none=True)
+        result["tokens_used"] = self.tokens_used or 0
+        return result

@@ -5,6 +5,7 @@ It ensures that only safe, read-only queries are executed and blocks potentially
 dangerous operations.
 """
 
+import re
 from typing import ClassVar
 
 import sqlglot
@@ -26,13 +27,16 @@ class SQLValidator:
     """
 
     # Allowed statement types at the top level (including set operations)
-    ALLOWED_STATEMENT_TYPES: ClassVar = {
-        exp.Select, exp.Union, exp.Intersect, exp.Except
-    }
+    ALLOWED_STATEMENT_TYPES: ClassVar = {exp.Select, exp.Union, exp.Intersect, exp.Except}
 
     # Allowed top-level expressions (including CTEs)
     ALLOWED_TOP_LEVEL: ClassVar = {
-        exp.Select, exp.Union, exp.Intersect, exp.Except, exp.With, exp.Subquery
+        exp.Select,
+        exp.Union,
+        exp.Intersect,
+        exp.Except,
+        exp.With,
+        exp.Subquery,
     }
 
     # Forbidden statement types
@@ -79,7 +83,7 @@ class SQLValidator:
         config: SecurityConfig,
         blocked_tables: list[str] | None = None,
         blocked_columns: list[str] | None = None,
-        allow_explain: bool = False,
+        allow_explain: bool | None = None,
     ) -> None:
         """Initialize SQL validator.
 
@@ -90,9 +94,12 @@ class SQLValidator:
             allow_explain: Whether to allow EXPLAIN statements.
         """
         self.config = config
-        self.blocked_tables = {t.lower() for t in (blocked_tables or [])}
-        self.blocked_columns = {c.lower() for c in (blocked_columns or [])}
-        self.allow_explain = allow_explain
+        self.blocked_tables = {
+            t.lower() for t in (config.blocked_tables if blocked_tables is None else blocked_tables)
+        }
+        configured_columns = config.blocked_columns if blocked_columns is None else blocked_columns
+        self.blocked_columns = {c.lower() for c in configured_columns}
+        self.allow_explain = config.allow_explain if allow_explain is None else allow_explain
 
         # Combine built-in dangerous functions with custom blocked functions
         self.blocked_functions = self.BUILTIN_DANGEROUS_FUNCTIONS | {
@@ -128,6 +135,17 @@ class SQLValidator:
         if not sql or not sql.strip():
             raise SQLParseError("SQL query cannot be empty")
 
+        # Only the plain, non-executing EXPLAIN form is supported. Validate
+        # its inner query with the same rules as a normal request.
+        if re.match(r"^\s*EXPLAIN\b", sql, re.IGNORECASE):
+            if not self.allow_explain:
+                raise SecurityViolationError("EXPLAIN statements are not allowed")
+            inner_sql = re.sub(r"^\s*EXPLAIN\s+", "", sql, count=1, flags=re.IGNORECASE)
+            if not re.match(r"^(SELECT|WITH)\b", inner_sql, re.IGNORECASE):
+                raise SecurityViolationError("Only EXPLAIN SELECT/WITH is allowed")
+            self.validate_or_raise(inner_sql)
+            return
+
         # Parse SQL using SQLGlot
         try:
             parsed = sqlglot.parse(sql, read="postgres")
@@ -149,23 +167,11 @@ class SQLValidator:
         if statement is None or isinstance(statement, type(None)):
             raise SQLParseError("No valid SQL statement found")
 
-        # Handle EXPLAIN statements (parsed as Command in sqlglot 28.5.0)
         if isinstance(statement, exp.Command):
-            # Check if it's an EXPLAIN command
             cmd_name = str(statement.this).upper() if statement.this else ""
-            if cmd_name == "EXPLAIN":
-                if not self.allow_explain:
-                    raise SecurityViolationError("EXPLAIN statements are not allowed")
-                # EXPLAIN is read-only and safe - it only shows query plans without executing.
-                # sqlglot 28.5.0 cannot parse EXPLAIN syntax reliably (falls back to Command),
-                # so we don't attempt to validate the inner query string to avoid false positives.
-                # Even "EXPLAIN DELETE" is safe as it won't actually delete data.
-                return None
-            else:
-                # Other commands are not allowed
-                raise SecurityViolationError(
-                    f"Command '{cmd_name}' is not allowed. Only SELECT queries are permitted."
-                )
+            raise SecurityViolationError(
+                f"Command '{cmd_name}' is not allowed. Only SELECT queries are permitted."
+            )
 
         # Handle CTE (WITH) statements - extract the main query
         if isinstance(statement, exp.With):
@@ -265,6 +271,15 @@ class SQLValidator:
         """
         if not self.blocked_columns:
             return None
+
+        # A star projection can include a blocked column even though the
+        # parser has no explicit exp.Column node for it.
+        for select in statement.find_all(exp.Select):
+            for projection in select.expressions:
+                if isinstance(projection, exp.Star) or (
+                    isinstance(projection, exp.Column) and projection.is_star
+                ):
+                    return "Wildcard projections are not allowed when columns are blocked"
 
         # Find all column references
         for column in statement.find_all(exp.Column):

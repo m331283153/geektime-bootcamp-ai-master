@@ -9,6 +9,7 @@ from pg_mcp.config.settings import (
     SecurityConfig,
     Settings,
     ValidationConfig,
+    ZhipuConfig,
     get_settings,
     reset_settings,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "SecurityConfig",
     "Settings",
     "ValidationConfig",
+    "ZhipuConfig",
     "get_settings",
     "reset_settings",
 ]

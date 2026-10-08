@@ -73,7 +73,8 @@ class SQLExecutor:
         Returns:
             tuple: (results, total_row_count) where:
                 - results: List of row dictionaries with serialized values
-                - total_row_count: Total number of rows (before limiting)
+                - total_row_count: Fetched count, at most max_rows + 1. The
+                  extra row indicates that more results were available.
 
         Raises:
             ExecutionTimeoutError: If query execution exceeds timeout.
@@ -99,10 +100,19 @@ class SQLExecutor:
                 # Set session parameters for security
                 await self._set_session_params(connection, timeout)
 
+                # Bound rows at the database, before asyncpg materializes them.
+                # EXPLAIN has a small plan result and cannot be used as a subquery.
+                bounded_sql = sql
+                if not sql.lstrip().upper().startswith("EXPLAIN"):
+                    bounded_sql = (
+                        f"SELECT * FROM ({sql.strip().rstrip(';')}) AS pg_mcp_result "  # noqa: S608
+                        f"LIMIT {max_rows + 1}"
+                    )
+
                 # Execute query with timeout
                 try:
                     records = await asyncio.wait_for(
-                        connection.fetch(sql),
+                        connection.fetch(bounded_sql),
                         timeout=timeout,
                     )
                 except TimeoutError as e:
@@ -114,7 +124,8 @@ class SQLExecutor:
                         },
                     ) from e
 
-                # Track total count before limiting
+                # The extra row indicates truncation without loading the full result.
+                # This is a lower bound when the result exceeds max_rows.
                 total_count = len(records)
 
                 # Limit number of returned rows

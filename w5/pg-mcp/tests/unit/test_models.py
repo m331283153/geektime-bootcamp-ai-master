@@ -370,6 +370,17 @@ class TestQueryResponse:
         assert response.generated_sql is not None
         assert response.data is None
 
+    def test_response_serialization_includes_token_count(self) -> None:
+        assert QueryResponse(success=True).to_dict()["tokens_used"] == 0
+
+    def test_response_rejects_data_and_error(self) -> None:
+        from pg_mcp.models.query import ErrorDetail
+
+        with pytest.raises(ValidationError):
+            QueryResponse(
+                success=True, data=QueryResult(), error=ErrorDetail(code="x", message="y")
+            )
+
 
 class TestErrorModels:
     """Tests for error models."""
