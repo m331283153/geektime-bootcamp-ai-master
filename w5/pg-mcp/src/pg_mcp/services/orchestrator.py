@@ -5,7 +5,6 @@ of the query processing pipeline: SQL generation, validation, execution, and res
 validation. It implements retry logic, error handling, and request tracking.
 """
 
-import asyncio
 import logging
 import time
 from contextlib import nullcontext
@@ -16,6 +15,7 @@ from asyncpg import Pool
 from pg_mcp.cache.schema_cache import SchemaCache
 from pg_mcp.config.settings import ResilienceConfig, ValidationConfig
 from pg_mcp.models.errors import (
+    CircuitOpenError,
     DatabaseError,
     ErrorCode,
     LLMError,
@@ -34,9 +34,10 @@ from pg_mcp.models.query import (
     ValidationResult,
 )
 from pg_mcp.observability.metrics import MetricsCollector
-from pg_mcp.observability.tracing import request_context
-from pg_mcp.resilience.circuit_breaker import CircuitBreaker
+from pg_mcp.observability.tracing import get_llm_usage, request_context
+from pg_mcp.resilience.circuit_breaker import CircuitBreaker, CircuitState
 from pg_mcp.resilience.rate_limiter import MultiRateLimiter
+from pg_mcp.resilience.retry import RetryPolicy, retry_async
 from pg_mcp.services.result_validator import ResultValidator
 from pg_mcp.services.sql_executor import SQLExecutor
 from pg_mcp.services.sql_generator import SQLGenerator
@@ -123,7 +124,11 @@ class QueryOrchestrator:
         started = time.monotonic()
         async with request_context() as request_id:
             response = await self._execute_query(request, request_id)
+            llm_usage = get_llm_usage()
+            response.tokens_used = sum(llm_usage.values())
             if self.metrics is not None:
+                for operation, tokens in llm_usage.items():
+                    self.metrics.increment_llm_tokens(operation, tokens)
                 metric_database = request.database or (
                     next(iter(self.pools)) if len(self.pools) == 1 else "unknown"
                 )
@@ -402,151 +407,125 @@ class QueryOrchestrator:
             ...     request_id="123",
             ... )
         """
-        # Check circuit breaker
-        if not self.circuit_breaker.allow_request():
-            raise LLMError(
-                message="SQL generation service is temporarily unavailable (circuit breaker open)",
-                details={
-                    "circuit_state": self.circuit_breaker.state,
-                    "failure_count": self.circuit_breaker.failure_count,
+        policy = RetryPolicy(
+            max_retries=self.resilience_config.max_retries,
+            retry_delay=self.resilience_config.retry_delay,
+            backoff_factor=self.resilience_config.backoff_factor,
+        )
+        previous_sql: str | None = None
+        error_feedback: str | None = None
+
+        def should_retry(error: Exception) -> bool:
+            return (
+                isinstance(error, (LLMError, SecurityViolationError, SQLParseError))
+                and not isinstance(error, CircuitOpenError)
+                and self.circuit_breaker.state != CircuitState.OPEN
+            )
+
+        def on_retry(error: Exception, attempt: int) -> None:
+            logger.warning(
+                "SQL generation attempt failed, retrying",
+                extra={
+                    "request_id": request_id,
+                    "attempt": attempt + 1,
+                    "error": str(error),
                 },
             )
 
-        previous_sql: str | None = None
-        error_feedback: str | None = None
-        max_retries = self.resilience_config.max_retries
-        tokens_used: int | None = None
-
-        for attempt in range(max_retries + 1):
+        async def attempt(attempt_number: int) -> tuple[str, ValidationResult, int | None]:
+            nonlocal previous_sql, error_feedback
+            logger.debug(
+                "Generating SQL",
+                extra={
+                    "request_id": request_id,
+                    "attempt": attempt_number + 1,
+                    "max_attempts": policy.max_retries + 1,
+                },
+            )
             try:
-                logger.debug(
-                    "Generating SQL",
-                    extra={
-                        "request_id": request_id,
-                        "attempt": attempt + 1,
-                        "max_retries": max_retries + 1,
-                    },
-                )
-
-                # Generate SQL
-                started = time.monotonic()
-                try:
-                    async with (
-                        self.rate_limiter.for_llm(timeout=self.resilience_config.acquire_timeout)
-                        if self.rate_limiter is not None
-                        else nullcontext()
-                    ):
-                        generated_sql = await self.sql_generator.generate(
-                            question=question,
-                            schema=schema,
-                            previous_attempt=previous_sql,
-                            error_feedback=error_feedback,
-                        )
-                except TimeoutError as e:
-                    raise RateLimitExceededError("LLM concurrency limit exceeded") from e
-                finally:
-                    if self.metrics is not None:
-                        self.metrics.increment_llm_call("generate_sql")
-                        self.metrics.observe_llm_latency("generate_sql", time.monotonic() - started)
-
-                # Note: tokens_used would come from OpenAI response metadata if available
-                # For now, we don't extract it, but it can be added later
-
-                logger.debug(
-                    "SQL generated",
-                    extra={
-                        "request_id": request_id,
-                        "sql_length": len(generated_sql),
-                    },
-                )
-
-                # Validate SQL
-                try:
-                    self.sql_validator.validate_or_raise(generated_sql)
-                except (SecurityViolationError, SQLParseError) as validation_error:
-                    if self.metrics is not None:
-                        self.metrics.increment_sql_rejected(type(validation_error).__name__)
-                    if attempt < max_retries:
-                        # Record as failure and retry with feedback
-                        logger.warning(
-                            "SQL validation failed, retrying with feedback",
-                            extra={
-                                "request_id": request_id,
-                                "attempt": attempt + 1,
-                                "error": str(validation_error),
+                async with (
+                    self.rate_limiter.for_llm(timeout=self.resilience_config.acquire_timeout)
+                    if self.rate_limiter is not None
+                    else nullcontext()
+                ):
+                    if not self.circuit_breaker.allow_request():
+                        raise CircuitOpenError(
+                            message="SQL generation service is temporarily unavailable "
+                            "(circuit breaker open or recovery probe busy)",
+                            details={
+                                "circuit_state": self.circuit_breaker.state,
+                                "failure_count": self.circuit_breaker.failure_count,
                             },
                         )
+
+                    try:
+                        started = time.monotonic()
+                        try:
+                            generated_sql = await self.sql_generator.generate(
+                                question=question,
+                                schema=schema,
+                                previous_attempt=previous_sql,
+                                error_feedback=error_feedback,
+                            )
+                        finally:
+                            if self.metrics is not None:
+                                self.metrics.increment_llm_call("generate_sql")
+                                self.metrics.observe_llm_latency(
+                                    "generate_sql", time.monotonic() - started
+                                )
+                        self.sql_validator.validate_or_raise(generated_sql)
+                    except (SecurityViolationError, SQLParseError) as error:
                         previous_sql = generated_sql
-                        error_feedback = str(validation_error)
-                        await asyncio.sleep(
-                            self.resilience_config.retry_delay
-                            * self.resilience_config.backoff_factor**attempt
-                        )
-                        continue
-                    else:
-                        # Out of retries, record failure and raise
+                        error_feedback = str(error)
+                        if self.metrics is not None:
+                            self.metrics.increment_sql_rejected(type(error).__name__)
                         self.circuit_breaker.record_failure()
-                        logger.error(
-                            "SQL validation failed after all retries",
-                            extra={
-                                "request_id": request_id,
-                                "attempts": attempt + 1,
-                                "error": str(validation_error),
-                            },
-                        )
                         raise
+                    except Exception:
+                        self.circuit_breaker.record_failure()
+                        raise
+                    except BaseException:
+                        self.circuit_breaker.cancel_request()
+                        raise
+                    else:
+                        self.circuit_breaker.record_success()
+            except TimeoutError as error:
+                raise RateLimitExceededError("LLM concurrency limit exceeded") from error
 
-                # Validation successful
-                self.circuit_breaker.record_success()
-                logger.info(
-                    "SQL generated and validated successfully",
-                    extra={
-                        "request_id": request_id,
-                        "attempts": attempt + 1,
-                    },
-                )
-
-                # Build validation result
-                validation_result = ValidationResult(
+            logger.info(
+                "SQL generated and validated successfully",
+                extra={"request_id": request_id, "attempts": attempt_number + 1},
+            )
+            return (
+                generated_sql,
+                ValidationResult(
                     is_valid=True,
                     is_select=True,
                     allows_data_modification=False,
                     uses_blocked_functions=[],
                     error_message=None,
-                )
+                ),
+                None,
+            )
 
-                return generated_sql, validation_result, tokens_used
-
-            except LLMError:
-                self.circuit_breaker.record_failure()
-                if attempt < max_retries:
-                    await asyncio.sleep(
-                        self.resilience_config.retry_delay
-                        * self.resilience_config.backoff_factor**attempt
-                    )
-                    continue
-                raise
-            except (RateLimitExceededError, SecurityViolationError, SQLParseError):
-                # Re-raise known errors
-                raise
-            except Exception as e:
-                # Unexpected error during generation
-                self.circuit_breaker.record_failure()
-                logger.exception(
-                    "Unexpected error during SQL generation",
-                    extra={"request_id": request_id},
-                )
-                raise LLMError(
-                    message=f"SQL generation failed unexpectedly: {e!s}",
-                    details={"error_type": type(e).__name__},
-                ) from e
-
-        # Should not reach here, but just in case
-        self.circuit_breaker.record_failure()
-        raise LLMError(
-            message="SQL generation failed after all retry attempts",
-            details={"max_retries": max_retries},
-        )
+        try:
+            return await retry_async(
+                attempt,
+                policy=policy,
+                should_retry=should_retry,
+                on_retry=on_retry,
+            )
+        except PgMcpError:
+            raise
+        except Exception as error:
+            logger.exception(
+                "Unexpected error during SQL generation",
+                extra={"request_id": request_id},
+            )
+            raise LLMError(
+                message=f"SQL generation failed unexpectedly: {error!s}",
+                details={"error_type": type(error).__name__},
+            ) from error
 
     async def _validate_results_safely(
         self,

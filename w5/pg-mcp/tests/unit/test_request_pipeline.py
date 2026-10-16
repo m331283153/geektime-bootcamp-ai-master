@@ -17,6 +17,7 @@ from pg_mcp.config.settings import (
 from pg_mcp.models.errors import LLMError, SecurityViolationError
 from pg_mcp.models.query import QueryRequest
 from pg_mcp.observability.tracing import get_request_id
+from pg_mcp.resilience.circuit_breaker import CircuitState
 from pg_mcp.resilience.rate_limiter import MultiRateLimiter
 from pg_mcp.services.orchestrator import QueryOrchestrator
 from pg_mcp.services.result_validator import ResultValidator
@@ -113,7 +114,7 @@ async def test_validation_retries_use_configured_backoff() -> None:
         SecurityViolationError("second"),
         None,
     ]
-    with patch("pg_mcp.services.orchestrator.asyncio.sleep", new_callable=AsyncMock) as sleep:
+    with patch("pg_mcp.resilience.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
         await orchestrator._generate_sql_with_retry("question", MagicMock(), "request-id")
 
     assert generator.generate.await_count == 3
@@ -126,12 +127,34 @@ async def test_transient_llm_error_retries() -> None:
         resilience=ResilienceConfig(max_retries=1, retry_delay=0.1)
     )
     generator.generate.side_effect = [LLMError("temporary"), "SELECT 1"]
-    with patch("pg_mcp.services.orchestrator.asyncio.sleep", new_callable=AsyncMock) as sleep:
+    with patch("pg_mcp.resilience.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
         sql, _, _ = await orchestrator._generate_sql_with_retry("question", MagicMock(), "id")
 
     assert sql == "SELECT 1"
     assert generator.generate.await_count == 2
     sleep.assert_awaited_once_with(0.1)
+
+
+@pytest.mark.asyncio
+async def test_open_circuit_stops_retries_within_same_request() -> None:
+    orchestrator, generator, _, _ = make_orchestrator(
+        resilience=ResilienceConfig(
+            max_retries=3,
+            retry_delay=0.1,
+            circuit_breaker_threshold=1,
+        )
+    )
+    generator.generate.side_effect = LLMError("model unavailable")
+
+    with patch("pg_mcp.resilience.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        response = await orchestrator.execute_query(
+            QueryRequest(question="source?", database="db2")
+        )
+
+    assert not response.success
+    assert generator.generate.await_count == 1
+    assert orchestrator.circuit_breaker.state == CircuitState.OPEN
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio

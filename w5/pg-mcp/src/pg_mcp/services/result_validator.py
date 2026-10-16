@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from pg_mcp.config.settings import OpenAIConfig, ValidationConfig, ZhipuConfig
 from pg_mcp.models.errors import LLMError, LLMTimeoutError, LLMUnavailableError
 from pg_mcp.models.query import ResultValidationResult
+from pg_mcp.observability.tracing import record_llm_usage, trace_async
 from pg_mcp.prompts.result_validation import (
     RESULT_VALIDATION_SYSTEM_PROMPT,
     build_validation_prompt,
@@ -60,6 +61,7 @@ class ResultValidator:
             timeout=validation_config.timeout_seconds,
         )
 
+    @trace_async("validate_result")
     async def validate(
         self,
         question: str,
@@ -130,6 +132,8 @@ class ResultValidator:
                 temperature=self.llm_config.temperature,
                 response_format={"type": "json_object"},  # Ensure JSON response
             )
+
+            record_llm_usage("validate_result", response)
 
             # Extract and parse the response
             if not response.choices:

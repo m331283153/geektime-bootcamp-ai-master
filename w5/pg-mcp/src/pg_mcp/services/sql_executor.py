@@ -15,6 +15,7 @@ from asyncpg import Connection, Pool
 
 from pg_mcp.config.settings import DatabaseConfig, SecurityConfig
 from pg_mcp.models.errors import DatabaseError, ExecutionTimeoutError
+from pg_mcp.observability.tracing import trace_async
 
 
 class SQLExecutor:
@@ -49,6 +50,7 @@ class SQLExecutor:
         self.security_config = security_config
         self.db_config = db_config
 
+    @trace_async("execute_sql")
     async def execute(
         self,
         sql: str,

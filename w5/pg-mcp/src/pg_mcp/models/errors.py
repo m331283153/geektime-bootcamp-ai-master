@@ -243,6 +243,10 @@ class LLMUnavailableError(LLMError):
         super().__init__(message=message, code=ErrorCode.LLM_UNAVAILABLE, details=details)
 
 
+class CircuitOpenError(LLMUnavailableError):
+    """The LLM circuit breaker is open or its recovery probe is busy."""
+
+
 class SchemaLoadError(PgMcpError):
     """Exception raised when schema loading fails."""
 

@@ -14,6 +14,7 @@ from asyncpg import Pool
 from pg_mcp.config.settings import CacheConfig
 from pg_mcp.db.introspection import SchemaIntrospector
 from pg_mcp.models.schema import DatabaseSchema
+from pg_mcp.observability.tracing import trace_async
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ class SchemaCache:
 
         return self._cache[database_name]
 
+    @trace_async("load_schema")
     async def load(
         self,
         database_name: str,

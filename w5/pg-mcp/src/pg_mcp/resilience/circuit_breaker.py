@@ -68,6 +68,7 @@ class CircuitBreaker:
         self._state = CircuitState.CLOSED
         self._failure_count = 0
         self._last_failure_time: float | None = None
+        self._probe_in_flight = False
 
         # Thread safety
         self._lock = Lock()
@@ -104,7 +105,12 @@ class CircuitBreaker:
         """
         with self._lock:
             self._update_state()
-            return self._state in (CircuitState.CLOSED, CircuitState.HALF_OPEN)
+            if self._state == CircuitState.CLOSED:
+                return True
+            if self._state == CircuitState.HALF_OPEN and not self._probe_in_flight:
+                self._probe_in_flight = True
+                return True
+            return False
 
     def record_success(self) -> None:
         """Record a successful request.
@@ -115,6 +121,7 @@ class CircuitBreaker:
         with self._lock:
             self._failure_count = 0
             self._last_failure_time = None
+            self._probe_in_flight = False
 
             if self._state == CircuitState.HALF_OPEN:
                 # Recovery confirmed, close the circuit
@@ -129,6 +136,7 @@ class CircuitBreaker:
         with self._lock:
             self._failure_count += 1
             self._last_failure_time = time.time()
+            self._probe_in_flight = False
 
             if self._state == CircuitState.HALF_OPEN:
                 # Recovery failed, reopen circuit
@@ -140,6 +148,11 @@ class CircuitBreaker:
                 # Check if we should open circuit
                 self._state = CircuitState.OPEN
 
+    def cancel_request(self) -> None:
+        """Release a half-open probe that ended without a service outcome."""
+        with self._lock:
+            self._probe_in_flight = False
+
     def reset(self) -> None:
         """Manually reset the circuit breaker to CLOSED state.
 
@@ -150,6 +163,7 @@ class CircuitBreaker:
             self._state = CircuitState.CLOSED
             self._failure_count = 0
             self._last_failure_time = None
+            self._probe_in_flight = False
 
     def _update_state(self) -> None:
         """Update state based on time and current state.

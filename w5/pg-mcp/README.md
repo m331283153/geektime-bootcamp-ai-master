@@ -519,9 +519,14 @@ curl http://localhost:9090/metrics
 - `pg_mcp_database_errors_total` - 数据库错误数
 - `pg_mcp_llm_tokens_used_total` - LLM token 使用总数
 
+`tokens_used` 会累计一次请求中 SQL 生成、重试和结果验证的模型用量；当服务商未返回
+`usage` 时，该次调用无法计数。指标按 `generate_sql` 和 `validate_result` 操作区分。
+
 ### 日志
 
-结构化 JSON 日志（或文本格式）输出到标准输出：
+结构化 JSON 日志（或文本格式）输出到标准错误流。设置
+`OBSERVABILITY_LOG_LEVEL=DEBUG` 和 `OBSERVABILITY_LOG_FORMAT=json` 可查看
+`request_id`、操作名和耗时组成的请求追踪记录：
 
 ```json
 {

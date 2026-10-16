@@ -112,6 +112,19 @@ class TestCircuitBreaker:
         assert breaker.state == CircuitState.HALF_OPEN
         assert breaker.allow_request() is True
 
+    def test_half_open_allows_only_one_probe_and_releases_cancelled_probe(self) -> None:
+        breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0)
+        breaker.record_failure()
+
+        assert breaker.state == CircuitState.HALF_OPEN
+        assert breaker.allow_request() is True
+        assert breaker.allow_request() is False
+
+        breaker.cancel_request()
+        assert breaker.allow_request() is True
+        breaker.record_success()
+        assert breaker.state == CircuitState.CLOSED
+
     def test_success_in_half_open_closes_circuit(self) -> None:
         """Success in HALF_OPEN should close the circuit."""
         breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=0.1)

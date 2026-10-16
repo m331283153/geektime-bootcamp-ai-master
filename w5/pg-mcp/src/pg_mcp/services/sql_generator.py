@@ -11,6 +11,7 @@ from openai import AsyncOpenAI
 
 from pg_mcp.config.settings import OpenAIConfig, ZhipuConfig
 from pg_mcp.models.errors import LLMError, LLMTimeoutError, LLMUnavailableError
+from pg_mcp.observability.tracing import record_llm_usage, trace_async
 from pg_mcp.prompts.sql_generation import SQL_GENERATION_SYSTEM_PROMPT, build_user_prompt
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ class SQLGenerator:
             timeout=config.timeout,
         )
 
+    @trace_async("generate_sql")
     async def generate(
         self,
         question: str,
@@ -132,6 +134,8 @@ class SQLGenerator:
                 message=f"{self.provider_name} API request failed: {error_msg}",
                 details={"error": error_msg},
             ) from e
+
+        record_llm_usage("generate_sql", response)
 
         # Extract SQL from response
         if not response.choices:

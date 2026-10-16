@@ -6,6 +6,7 @@ the query processing pipeline, enabling end-to-end tracing of requests.
 
 import contextvars
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +19,10 @@ from pydantic import BaseModel
 _request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "request_id", default=None
 )
+_llm_usage_var: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "llm_usage", default=None
+)
+_trace_logger = logging.getLogger("pg_mcp.trace")
 
 # Type variables for decorators
 P = ParamSpec("P")
@@ -113,10 +118,48 @@ async def request_context(request_id: str | None = None) -> AsyncIterator[str]:
         request_id = generate_request_id()
 
     token = _request_id_var.set(request_id)
+    usage_token = _llm_usage_var.set({})
     try:
         yield request_id
     finally:
+        _llm_usage_var.reset(usage_token)
         _request_id_var.reset(token)
+
+
+def record_llm_usage(operation: str, response: Any) -> int | None:
+    """Record total tokens from an OpenAI-compatible response, when supplied."""
+    usage = getattr(response, "usage", None)
+    total = getattr(usage, "total_tokens", None)
+    if type(total) is not int:
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+        if type(prompt) is int and type(completion) is int:
+            total = prompt + completion
+    if type(total) is not int or total < 0:
+        return None
+    current = _llm_usage_var.get()
+    if current is not None:
+        updated = current.copy()
+        updated[operation] = updated.get(operation, 0) + total
+        _llm_usage_var.set(updated)
+    return total
+
+
+def get_llm_usage() -> dict[str, int]:
+    """Return model token totals accumulated in the current request."""
+    return dict(_llm_usage_var.get() or {})
+
+
+def _trace_event(event: str, operation: str, request_id: str, started: float) -> None:
+    _trace_logger.debug(
+        "Trace %s",
+        event,
+        extra={
+            "request_id": request_id,
+            "operation": operation,
+            "duration_ms": (time.monotonic() - started) * 1000,
+        },
+    )
 
 
 def trace_async(
@@ -124,8 +167,7 @@ def trace_async(
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
     """Decorator to trace async functions with request ID.
 
-    Automatically injects request_id into log records and ensures
-    context propagation through async calls.
+    Emit request-scoped span events without changing global logging state.
 
     Args:
         operation: Optional operation name. If not provided, uses function name.
@@ -146,27 +188,18 @@ def trace_async(
         @wraps(func)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
             request_id = get_request_id()
-
-            if request_id:
-                # Create a log adapter that adds request_id to all log records
-                old_factory = logging.getLogRecordFactory()
-
-                def record_factory(*factory_args: Any, **factory_kwargs: Any) -> logging.LogRecord:
-                    record = old_factory(*factory_args, **factory_kwargs)
-                    record.request_id = request_id
-                    record.operation = op_name
-                    return record
-
-                logging.setLogRecordFactory(record_factory)
-
-                try:
-                    result = await func(*args, **kwargs)
-                    return result
-                finally:
-                    logging.setLogRecordFactory(old_factory)
-            else:
-                # No request context, just execute
+            if request_id is None:
                 return await func(*args, **kwargs)
+
+            started = time.monotonic()
+            _trace_event("started", op_name, request_id, started)
+            try:
+                result = await func(*args, **kwargs)
+            except BaseException:
+                _trace_event("failed", op_name, request_id, started)
+                raise
+            _trace_event("completed", op_name, request_id, started)
+            return result
 
         return wrapper
 
@@ -199,25 +232,18 @@ def trace_sync(
         @wraps(func)
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
             request_id = get_request_id()
-
-            if request_id:
-                old_factory = logging.getLogRecordFactory()
-
-                def record_factory(*factory_args: Any, **factory_kwargs: Any) -> logging.LogRecord:
-                    record = old_factory(*factory_args, **factory_kwargs)
-                    record.request_id = request_id
-                    record.operation = op_name
-                    return record
-
-                logging.setLogRecordFactory(record_factory)
-
-                try:
-                    result = func(*args, **kwargs)
-                    return result
-                finally:
-                    logging.setLogRecordFactory(old_factory)
-            else:
+            if request_id is None:
                 return func(*args, **kwargs)
+
+            started = time.monotonic()
+            _trace_event("started", op_name, request_id, started)
+            try:
+                result = func(*args, **kwargs)
+            except BaseException:
+                _trace_event("failed", op_name, request_id, started)
+                raise
+            _trace_event("completed", op_name, request_id, started)
+            return result
 
         return wrapper
 

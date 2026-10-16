@@ -13,6 +13,7 @@ from sqlglot import exp
 
 from pg_mcp.config.settings import SecurityConfig
 from pg_mcp.models.errors import SecurityViolationError, SQLParseError
+from pg_mcp.observability.tracing import trace_sync
 
 
 class SQLValidator:
@@ -121,6 +122,7 @@ class SQLValidator:
         except (SecurityViolationError, SQLParseError) as e:
             return (False, str(e))
 
+    @trace_sync("validate_sql")
     def validate_or_raise(self, sql: str) -> None:
         """Validate SQL query and raise exception on violation.
 
